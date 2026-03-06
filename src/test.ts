@@ -106,6 +106,51 @@ async function runTests(): Promise<void> {
   console.log('     apiKey: "your-api-key"');
   console.log('   });');
   console.log('   const models = await client.getModels();');
+
+  // Test 7: Initialize client with tool-calling callbacks
+  console.log('\nTest 7: Initialize with tool-calling callbacks');
+  try {
+    // Track tool-call state (used in integration scenarios)
+    const _toolCallReceived = { value: false };
+    const _receivedToolName = { value: '' };
+    const _receivedParams = { value: {} as Record<string, unknown> };
+
+    const client = new OpenWebUIClient({
+      url: 'http://localhost:3000',
+      apiKey: 'test-api-key',
+      callbacks: {
+        onToolExecute: (toolName, params) => {
+          _toolCallReceived.value = true;
+          _receivedToolName.value = toolName;
+          _receivedParams.value = params;
+          return `Result for ${toolName}`;
+        },
+        onConnect: (sid) => {
+          console.log(`   Socket connected with sid: ${sid}`);
+        },
+        onDisconnect: () => {
+          console.log('   Socket disconnected');
+        },
+        onChatCompletion: (chatId, content, done) => {
+          console.log(`   Chat completion: chatId=${chatId}, done=${done}, content=${content.substring(0, 50)}`);
+        },
+        onStatus: (chatId, description) => {
+          console.log(`   Status: chatId=${chatId}, description=${description}`);
+        },
+      },
+    });
+
+    console.log('✅ PASSED: Client with callbacks initialized successfully');
+    console.log('   socketId:', client.socketId ?? '(not yet connected)');
+
+    // Clean up
+    client.disconnect();
+    console.log('   Disconnected successfully\n');
+  } catch (error) {
+    if (error instanceof Error) {
+      console.log('❌ FAILED:', error.message, '\n');
+    }
+  }
 }
 
 runTests().catch((error) => {

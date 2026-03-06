@@ -2,6 +2,64 @@
  * TypeScript type definitions for OpenWebUI Client Plugin
  */
 
+// ── Socket.IO callback types ─────────────────────────────────────
+
+/**
+ * Callback invoked when Open-WebUI asks the client to execute a tool.
+ * Must return the tool result (string) which is sent back as the
+ * Socket.IO acknowledgement.
+ */
+export type ToolExecuteCallback = (
+  toolName: string,
+  params: Record<string, unknown>
+) => string | Promise<string>;
+
+/**
+ * Callback invoked when a chat:completion event arrives via Socket.IO.
+ */
+export type ChatCompletionEventCallback = (
+  chatId: string,
+  content: string,
+  done: boolean
+) => void;
+
+/**
+ * Callback invoked when a status event arrives via Socket.IO.
+ */
+export type StatusEventCallback = (
+  chatId: string,
+  description: string
+) => void;
+
+/**
+ * Aggregated callbacks for Socket.IO events.
+ */
+export interface SocketCallbacks {
+  /** Called when the server requests tool execution. Must return the tool result. */
+  onToolExecute?: ToolExecuteCallback;
+  /** Called when a chat:completion event is received. */
+  onChatCompletion?: ChatCompletionEventCallback;
+  /** Called when a status event is received. */
+  onStatus?: StatusEventCallback;
+  /** Called when the Socket.IO connection is established. Receives the sid. */
+  onConnect?: (sid: string) => void;
+  /** Called when the Socket.IO connection is lost. */
+  onDisconnect?: () => void;
+}
+
+/**
+ * Shape of the raw Socket.IO event data delivered on the "events" channel.
+ */
+export interface SocketEventData {
+  chat_id?: string;
+  data?: {
+    type: string;
+    data?: Record<string, unknown>;
+  };
+}
+
+// ── Client configuration ─────────────────────────────────────────
+
 /**
  * Client configuration options
  */
@@ -12,6 +70,8 @@ export interface OpenWebUIConfig {
   apiKey: string;
   /** Request timeout in milliseconds (optional, default: 30000) */
   timeout?: number;
+  /** Callbacks for Socket.IO events (tool execution, chat completion, etc.) */
+  callbacks?: SocketCallbacks;
 }
 
 /**
@@ -63,6 +123,12 @@ export interface ChatCompletionPayload {
   function_call?: 'none' | 'auto' | { name: string };
   /** RAG: Reference files or knowledge collections */
   files?: FileReference[];
+  /** Socket.IO session ID — backend uses this to route tool-execution events */
+  session_id?: string;
+  /** Tool server definitions for the backend */
+  tool_servers?: unknown[];
+  /** Chat ID for the conversation */
+  chat_id?: string;
 }
 
 /**

@@ -4,6 +4,7 @@
  * Written in TypeScript
  */
 
+import { io, type Socket } from 'socket.io-client';
 import type {
   OpenWebUIConfig,
   ChatCompletionPayload,
@@ -16,6 +17,8 @@ import type {
   OllamaEmbedPayload,
   OllamaEmbedResponse,
   OllamaTagsResponse,
+  SocketCallbacks,
+  SocketEventData,
 } from './types.js';
 
 export type {
@@ -33,12 +36,20 @@ export type {
   OllamaEmbedPayload,
   OllamaEmbedResponse,
   OllamaTagsResponse,
+  SocketCallbacks,
+  SocketEventData,
+  ToolExecuteCallback,
+  ChatCompletionEventCallback,
+  StatusEventCallback,
 } from './types.js';
 
 export class OpenWebUIClient {
   private readonly url: string;
   private readonly apiKey: string;
   private readonly timeout: number;
+  private readonly callbacks?: SocketCallbacks;
+  private socket?: Socket;
+  private sid?: string;
 
   constructor(config: OpenWebUIConfig) {
     if (!config.url) {
@@ -52,6 +63,131 @@ export class OpenWebUIClient {
     this.url = config.url.replace(/\/$/, '');
     this.apiKey = config.apiKey;
     this.timeout = config.timeout ?? 30000;
+    this.callbacks = config.callbacks;
+
+    if (this.callbacks) {
+      this.connectSocket();
+    }
+  }
+
+  /**
+   * Get the current Socket.IO session ID for the `/` namespace.
+   * Returns `undefined` when not connected.
+   */
+  get socketId(): string | undefined {
+    return this.sid;
+  }
+
+  // ────────────────────────────────────────────────────────────────
+  // Socket.IO
+  // ────────────────────────────────────────────────────────────────
+
+  /**
+   * Establish the Socket.IO connection to Open-WebUI and wire up
+   * event handlers that delegate to `this.callbacks`.
+   */
+  private connectSocket(): void {
+    const socket = io(this.url, {
+      path: '/ws/socket.io',
+      auth: { token: this.apiKey },
+      transports: ['websocket', 'polling'],
+      reconnection: true,
+      reconnectionDelay: 1000,
+      reconnectionDelayMax: 5000,
+    });
+
+    socket.on('connect', () => {
+      this.sid = socket.id;
+      // Signal our session to the backend (mirrors the Python client)
+      socket.emit('user-join', { auth: { token: this.apiKey } });
+      this.callbacks?.onConnect?.(this.sid ?? '');
+    });
+
+    socket.on('disconnect', () => {
+      this.sid = undefined;
+      this.callbacks?.onDisconnect?.();
+    });
+
+    // The "events" channel carries all tool / chat / status events.
+    // When the backend uses sio.call() (for execute:tool), the return
+    // value of the listener is sent back as the acknowledgement.
+    socket.on('events', async (rawData: SocketEventData, ack?: (result: string) => void): Promise<string | void> => {
+      const eventWrapper = rawData?.data;
+      if (!eventWrapper) return;
+
+      const eventType = eventWrapper.type ?? '';
+      const payload = (eventWrapper.data ?? {}) as Record<string, unknown>;
+      const chatId = rawData.chat_id ?? '';
+
+      switch (eventType) {
+        case 'execute:tool': {
+          const toolName = (payload.name as string) ?? '';
+          const toolParams = (payload.params as Record<string, unknown>) ?? {};
+          if (this.callbacks?.onToolExecute) {
+            const result = await this.callbacks.onToolExecute(toolName, toolParams);
+            // Acknowledge the tool result back to the server
+            if (typeof ack === 'function') {
+              ack(result);
+            }
+            return result; // also returned for sio.call()-style invocations
+          }
+          break;
+        }
+        case 'chat:completion': {
+          const content = (payload.content as string) ?? '';
+          const done = Boolean(payload.done);
+          this.callbacks?.onChatCompletion?.(chatId, content, done);
+          break;
+        }
+        case 'status': {
+          const description = (payload.description as string) ?? '';
+          this.callbacks?.onStatus?.(chatId, description);
+          break;
+        }
+        default:
+          // Ignored event types: source, citation, chat:active, chat:title, etc.
+          break;
+      }
+    });
+
+    this.socket = socket;
+  }
+
+  /**
+   * Disconnect the Socket.IO connection and clean up resources.
+   */
+  disconnect(): void {
+    if (this.socket) {
+      this.socket.disconnect();
+      this.socket = undefined;
+      this.sid = undefined;
+    }
+  }
+
+  /**
+   * Returns a promise that resolves once the Socket.IO connection is
+   * established (or immediately if already connected).
+   * Rejects if no callbacks were provided (socket not initialised).
+   */
+  waitForConnection(timeoutMs = 10000): Promise<string> {
+    return new Promise((resolve, reject) => {
+      if (this.sid) {
+        resolve(this.sid);
+        return;
+      }
+      if (!this.socket) {
+        reject(new Error('Socket.IO not initialised — provide callbacks in config'));
+        return;
+      }
+      const timer = setTimeout(() => {
+        reject(new Error(`Socket.IO connection timeout after ${timeoutMs}ms`));
+      }, timeoutMs);
+
+      this.socket.once('connect', () => {
+        clearTimeout(timer);
+        resolve(this.sid ?? this.socket?.id ?? '');
+      });
+    });
   }
 
   /**
@@ -132,11 +268,18 @@ export class OpenWebUIClient {
   async createChatCompletion(
     payload: ChatCompletionPayload
   ): Promise<ChatCompletionResponse> {
+    // Automatically inject the Socket.IO session ID so the backend
+    // routes tool-execution events to this client.
+    const body = { ...payload };
+    if (this.sid && !body.session_id) {
+      body.session_id = this.sid;
+    }
+
     return await this.request<ChatCompletionResponse>(
       '/api/chat/completions',
       {
         method: 'POST',
-        body: payload,
+        body,
       }
     );
   }

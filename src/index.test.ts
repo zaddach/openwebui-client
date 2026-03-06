@@ -14,7 +14,52 @@ import type {
   OllamaEmbedResponse,
   OllamaTagsResponse,
   UploadedFile,
+  SocketCallbacks,
 } from './types.js';
+
+// ── Socket.IO mock infrastructure ────────────────────────────────
+// We capture the event handlers registered by the client so we can
+// invoke them from tests.
+type EventHandler = (...args: unknown[]) => unknown;
+
+function createMockSocket() {
+  const handlers: Record<string, EventHandler[]> = {};
+  const mockSocket = {
+    id: 'mock-sid-12345',
+    on: vi.fn((event: string, handler: EventHandler) => {
+      if (!handlers[event]) handlers[event] = [];
+      handlers[event].push(handler);
+    }),
+    once: vi.fn((event: string, handler: EventHandler) => {
+      if (!handlers[event]) handlers[event] = [];
+      handlers[event].push(handler);
+    }),
+    emit: vi.fn(),
+    disconnect: vi.fn(),
+    connected: true,
+    /** Test helper: fire an event as if the server sent it */
+    _fire(event: string, ...args: unknown[]): unknown {
+      let result: unknown;
+      for (const h of handlers[event] ?? []) {
+        result = h(...args);
+      }
+      return result;
+    },
+  };
+  return mockSocket;
+}
+
+let latestMockSocket: ReturnType<typeof createMockSocket>;
+
+vi.mock('socket.io-client', () => ({
+  io: vi.fn(() => {
+    latestMockSocket = createMockSocket();
+    return latestMockSocket;
+  }),
+}));
+
+// Import the mocked io so tests can inspect call history
+import { io as ioMock } from 'socket.io-client';
 
 // Mock fetch globally
 global.fetch = vi.fn();
@@ -680,6 +725,366 @@ describe('OpenWebUIClient', () => {
       });
 
       await expect(client.getModels()).rejects.toThrow('Unknown error occurred');
+    });
+  });
+
+  // ════════════════════════════════════════════════════════════════
+  // Socket.IO  / tool-calling tests
+  // ════════════════════════════════════════════════════════════════
+
+  describe('Socket.IO connection', () => {
+    it('should NOT create a socket when no callbacks are provided', () => {
+      vi.mocked(ioMock).mockClear();
+
+      const client = new OpenWebUIClient({
+        url: mockUrl,
+        apiKey: mockApiKey,
+      });
+
+      expect(ioMock).not.toHaveBeenCalled();
+      expect(client.socketId).toBeUndefined();
+    });
+
+    it('should create a socket when callbacks are provided', () => {
+      vi.mocked(ioMock).mockClear();
+
+      // eslint-disable-next-line @typescript-eslint/no-unused-vars
+      void new OpenWebUIClient({
+        url: mockUrl,
+        apiKey: mockApiKey,
+        callbacks: {},
+      });
+
+      expect(ioMock).toHaveBeenCalledWith(mockUrl, expect.objectContaining({
+        path: '/ws/socket.io',
+        auth: { token: mockApiKey },
+        transports: ['websocket', 'polling'],
+      }));
+    });
+
+    it('should store sid and call onConnect when socket connects', () => {
+      const onConnect = vi.fn();
+      const client = new OpenWebUIClient({
+        url: mockUrl,
+        apiKey: mockApiKey,
+        callbacks: { onConnect },
+      });
+
+      // Simulate the 'connect' event
+      latestMockSocket._fire('connect');
+
+      expect(client.socketId).toBe('mock-sid-12345');
+      expect(onConnect).toHaveBeenCalledWith('mock-sid-12345');
+      // Should also emit user-join
+      expect(latestMockSocket.emit).toHaveBeenCalledWith('user-join', {
+        auth: { token: mockApiKey },
+      });
+    });
+
+    it('should clear sid and call onDisconnect when socket disconnects', () => {
+      const onDisconnect = vi.fn();
+      const client = new OpenWebUIClient({
+        url: mockUrl,
+        apiKey: mockApiKey,
+        callbacks: { onDisconnect },
+      });
+
+      latestMockSocket._fire('connect');
+      expect(client.socketId).toBe('mock-sid-12345');
+
+      latestMockSocket._fire('disconnect');
+      expect(client.socketId).toBeUndefined();
+      expect(onDisconnect).toHaveBeenCalled();
+    });
+
+    it('should clean up when disconnect() is called', () => {
+      const client = new OpenWebUIClient({
+        url: mockUrl,
+        apiKey: mockApiKey,
+        callbacks: {},
+      });
+
+      latestMockSocket._fire('connect');
+      client.disconnect();
+      expect(latestMockSocket.disconnect).toHaveBeenCalled();
+      expect(client.socketId).toBeUndefined();
+    });
+  });
+
+  describe('Socket.IO event handling', () => {
+    it('should invoke onToolExecute callback and acknowledge result for execute:tool events', async () => {
+      const onToolExecute = vi.fn().mockReturnValue('Taurus: Next Tuesday you will befriend a baby otter.');
+      void new OpenWebUIClient({
+        url: mockUrl,
+        apiKey: mockApiKey,
+        callbacks: { onToolExecute },
+      });
+
+      latestMockSocket._fire('connect');
+
+      const ack = vi.fn();
+      const eventData = {
+        chat_id: 'chat-123',
+        data: {
+          type: 'execute:tool',
+          data: {
+            name: 'get_horoscope',
+            params: { sign: 'Taurus' },
+          },
+        },
+      };
+
+      // Fire the events handler
+      await latestMockSocket._fire('events', eventData, ack);
+
+      expect(onToolExecute).toHaveBeenCalledWith('get_horoscope', { sign: 'Taurus' });
+      expect(ack).toHaveBeenCalledWith('Taurus: Next Tuesday you will befriend a baby otter.');
+    });
+
+    it('should invoke onToolExecute callback with async handler', async () => {
+      const onToolExecute = vi.fn().mockResolvedValue('async result');
+      void new OpenWebUIClient({
+        url: mockUrl,
+        apiKey: mockApiKey,
+        callbacks: { onToolExecute },
+      });
+
+      latestMockSocket._fire('connect');
+
+      const ack = vi.fn();
+      const eventData = {
+        chat_id: 'chat-456',
+        data: {
+          type: 'execute:tool',
+          data: {
+            name: 'some_async_tool',
+            params: { key: 'value' },
+          },
+        },
+      };
+
+      await latestMockSocket._fire('events', eventData, ack);
+
+      expect(onToolExecute).toHaveBeenCalledWith('some_async_tool', { key: 'value' });
+      expect(ack).toHaveBeenCalledWith('async result');
+    });
+
+    it('should invoke onChatCompletion callback for chat:completion events', () => {
+      const onChatCompletion = vi.fn();
+      void new OpenWebUIClient({
+        url: mockUrl,
+        apiKey: mockApiKey,
+        callbacks: { onChatCompletion },
+      });
+
+      latestMockSocket._fire('connect');
+
+      const eventData = {
+        chat_id: 'chat-789',
+        data: {
+          type: 'chat:completion',
+          data: {
+            content: 'Hello! How can I help?',
+            done: true,
+          },
+        },
+      };
+
+      latestMockSocket._fire('events', eventData);
+
+      expect(onChatCompletion).toHaveBeenCalledWith('chat-789', 'Hello! How can I help?', true);
+    });
+
+    it('should invoke onStatus callback for status events', () => {
+      const onStatus = vi.fn();
+      void new OpenWebUIClient({
+        url: mockUrl,
+        apiKey: mockApiKey,
+        callbacks: { onStatus },
+      });
+
+      latestMockSocket._fire('connect');
+
+      const eventData = {
+        chat_id: 'chat-abc',
+        data: {
+          type: 'status',
+          data: {
+            description: 'Processing your request...',
+          },
+        },
+      };
+
+      latestMockSocket._fire('events', eventData);
+
+      expect(onStatus).toHaveBeenCalledWith('chat-abc', 'Processing your request...');
+    });
+
+    it('should gracefully ignore unknown event types', () => {
+      const callbacks: SocketCallbacks = {
+        onToolExecute: vi.fn(),
+        onChatCompletion: vi.fn(),
+        onStatus: vi.fn(),
+      };
+
+      void new OpenWebUIClient({
+        url: mockUrl,
+        apiKey: mockApiKey,
+        callbacks,
+      });
+
+      latestMockSocket._fire('connect');
+
+      const eventData = {
+        chat_id: 'chat-xyz',
+        data: {
+          type: 'chat:title',
+          data: { title: 'New conversation' },
+        },
+      };
+
+      // Should not throw
+      latestMockSocket._fire('events', eventData);
+
+      expect(callbacks.onToolExecute).not.toHaveBeenCalled();
+      expect(callbacks.onChatCompletion).not.toHaveBeenCalled();
+      expect(callbacks.onStatus).not.toHaveBeenCalled();
+    });
+
+    it('should gracefully handle malformed event data', () => {
+      void new OpenWebUIClient({
+        url: mockUrl,
+        apiKey: mockApiKey,
+        callbacks: { onToolExecute: vi.fn() },
+      });
+
+      latestMockSocket._fire('connect');
+
+      // Missing data wrapper
+      latestMockSocket._fire('events', {});
+      latestMockSocket._fire('events', null);
+      latestMockSocket._fire('events', { data: null });
+      // None of these should throw
+    });
+  });
+
+  describe('session_id injection in createChatCompletion', () => {
+    it('should inject session_id when socket is connected', async () => {
+      const payload: ChatCompletionPayload = {
+        model: 'gpt-3.5-turbo',
+        messages: [{ role: 'user', content: 'Hello' }],
+      };
+
+      const mockResponse: ChatCompletionResponse = {
+        id: 'chat-1',
+        object: 'chat.completion',
+        created: 1234567890,
+        model: 'gpt-3.5-turbo',
+        choices: [{
+          index: 0,
+          message: { role: 'assistant', content: 'Hi!' },
+          finish_reason: 'stop',
+        }],
+      };
+
+      (global.fetch as any).mockResolvedValueOnce({
+        ok: true,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        json: async () => mockResponse,
+      });
+
+      const client = new OpenWebUIClient({
+        url: mockUrl,
+        apiKey: mockApiKey,
+        callbacks: {},
+      });
+
+      // Simulate connection
+      latestMockSocket._fire('connect');
+
+      await client.createChatCompletion(payload);
+
+      // Verify that session_id was injected into the body
+      const fetchCall = (global.fetch as any).mock.calls[0];
+      const sentBody = JSON.parse(fetchCall[1].body);
+      expect(sentBody.session_id).toBe('mock-sid-12345');
+    });
+
+    it('should NOT overwrite an explicitly provided session_id', async () => {
+      const payload: ChatCompletionPayload = {
+        model: 'gpt-3.5-turbo',
+        messages: [{ role: 'user', content: 'Hello' }],
+        session_id: 'explicit-sid',
+      };
+
+      const mockResponse: ChatCompletionResponse = {
+        id: 'chat-2',
+        object: 'chat.completion',
+        created: 1234567890,
+        model: 'gpt-3.5-turbo',
+        choices: [{
+          index: 0,
+          message: { role: 'assistant', content: 'Hi!' },
+          finish_reason: 'stop',
+        }],
+      };
+
+      (global.fetch as any).mockResolvedValueOnce({
+        ok: true,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        json: async () => mockResponse,
+      });
+
+      const client = new OpenWebUIClient({
+        url: mockUrl,
+        apiKey: mockApiKey,
+        callbacks: {},
+      });
+
+      latestMockSocket._fire('connect');
+
+      await client.createChatCompletion(payload);
+
+      const fetchCall = (global.fetch as any).mock.calls[0];
+      const sentBody = JSON.parse(fetchCall[1].body);
+      expect(sentBody.session_id).toBe('explicit-sid');
+    });
+
+    it('should NOT inject session_id when socket is not connected', async () => {
+      const payload: ChatCompletionPayload = {
+        model: 'gpt-3.5-turbo',
+        messages: [{ role: 'user', content: 'Hello' }],
+      };
+
+      const mockResponse: ChatCompletionResponse = {
+        id: 'chat-3',
+        object: 'chat.completion',
+        created: 1234567890,
+        model: 'gpt-3.5-turbo',
+        choices: [{
+          index: 0,
+          message: { role: 'assistant', content: 'Hi!' },
+          finish_reason: 'stop',
+        }],
+      };
+
+      (global.fetch as any).mockResolvedValueOnce({
+        ok: true,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        json: async () => mockResponse,
+      });
+
+      const client = new OpenWebUIClient({
+        url: mockUrl,
+        apiKey: mockApiKey,
+        // No callbacks → no socket
+      });
+
+      await client.createChatCompletion(payload);
+
+      const fetchCall = (global.fetch as any).mock.calls[0];
+      const sentBody = JSON.parse(fetchCall[1].body);
+      expect(sentBody.session_id).toBeUndefined();
     });
   });
 });
